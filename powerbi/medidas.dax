@@ -1,0 +1,15 @@
+// Medida NUEVA: gasto solo de las combinaciones categoría-centro-mes que tienen presupuesto
+Gasto con Presupuesto =
+SUMX(
+    FILTER(Gastos, NOT ISBLANK(RELATED(Presupuesto[presupuesto_total]))),
+    Gastos[ monto ]
+)
+
+// Medidas que CAMBIAN
+Diferencia =
+IF([Presupuesto Total] > 0, [Gasto con Presupuesto] - [Presupuesto Total])
+
+% Variacion =
+DIVIDE([Diferencia], [Presupuesto Total])
+
+// "Gasto Total" y "Presupuesto Total" quedan igual

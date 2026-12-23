@@ -77,6 +77,8 @@ Datos brutos (CSV) → Limpieza SQL → Análisis SQL → Dashboard Power BI
 
 ## SQL — Paso a Paso
 
+Las consultas se ejecutan en orden, desde la raíz del repositorio, en [DuckDB](https://duckdb.org). La primera, [`00_carga.sql`](sql/00_carga.sql), lee los CSV y convierte los montos (`" 1.070.651 "`) y las fechas (`dd-mm-aaaa`) de texto a número y fecha.
+
 ### 1. Limpieza y Normalización
 
 `TRIM()` y `LOWER()` solos no son suficientes. El dataset tiene abreviaturas (`AF`, `ADMIN`) que requieren mapeo explícito. Sin esto, el JOIN entre gastos y presupuesto pierde registros sin advertencia, generando falsos positivos de desviación.
@@ -204,74 +206,81 @@ WHERE ranking <= 10;
 
 ### 5. Gasto Real vs. Presupuesto
 
-`LEFT JOIN` para conservar todos los gastos, incluso sin presupuesto asignado. `COALESCE` convierte los NULL del LEFT JOIN en 0 para permitir el cálculo de diferencia. Los centros fantasma se excluyen explícitamente.
+Tres decisiones evitan resultados erróneos:
+
+- **Una sola versión del presupuesto (`Budget`).** Forecast Q1 y Q2 son actualizaciones del mismo presupuesto; sumarlas lo triplica.
+- **Agrupar antes del JOIN.** Ambas tablas tienen varias líneas por categoría, centro y mes. Al cruzar detalle con detalle, cada gasto se repite por cada línea de presupuesto. Al agrupar primero, se cruza una fila con una fila.
+- **Sin presupuesto no es presupuesto cero.** El `LEFT JOIN` conserva todo el gasto, y los centros sin presupuesto quedan en `NULL` para no mostrarlos como sobregasto.
+
+Después de limpiar ambas tablas (igual que en los pasos anteriores):
 
 ```sql
-WITH gastos_clean AS (
-    SELECT
-        CASE 
-            WHEN TRIM(LOWER(categoria)) IN ('admin','administracion','administración') 
-                 THEN 'administración'
-            WHEN TRIM(LOWER(categoria)) IN ('af','activo fijo','activo_fijo') 
-                 THEN 'activo fijo'
-            ELSE TRIM(LOWER(categoria))
-        END AS categoria,
-        REPLACE(TRIM(LOWER(centro_costo)), '-', '') AS centro_costo,
-        DATE_TRUNC('month', fecha) AS mes,
-        CAST(monto AS DECIMAL(18,2)) AS monto
-    FROM gastos
+gasto_mensual AS (
+    SELECT categoria, centro_costo, mes, SUM(monto) AS gasto_total
+    FROM gastos_clean
+    GROUP BY categoria, centro_costo, mes
 ),
-presupuesto_clean AS (
-    SELECT
-        CASE 
-            WHEN TRIM(LOWER(categoria)) IN ('admin','administracion','administración') 
-                 THEN 'administración'
-            WHEN TRIM(LOWER(categoria)) IN ('af','activo fijo','activo_fijo') 
-                 THEN 'activo fijo'
-            ELSE TRIM(LOWER(categoria))
-        END AS categoria,
-        REPLACE(TRIM(LOWER(centro_costo)), '-', '') AS centro_costo,
-        DATE_TRUNC('month', fecha) AS mes,
-        CAST(monto_presupuestado AS DECIMAL(18,2)) AS monto_presupuestado
-    FROM presupuesto
-    WHERE centro_costo NOT IN ('ti999', 'mk0123', 'tec1213')
+presupuesto_mensual AS (
+    SELECT categoria, centro_costo, mes, SUM(monto_presupuestado) AS presupuesto
+    FROM presupuesto_clean
+    WHERE centro_costo NOT IN ('ti999', 'mk0123', 'tec1213') -- centros fantasma excluidos
+    GROUP BY categoria, centro_costo, mes
 )
 SELECT
     g.categoria,
     g.centro_costo,
     g.mes,
-    SUM(g.monto) AS gasto_total,
-    COALESCE(SUM(p.monto_presupuestado), 0) AS presupuesto,
-    SUM(g.monto) - COALESCE(SUM(p.monto_presupuestado), 0) AS diferencia,
-    CASE
-        WHEN COALESCE(SUM(p.monto_presupuestado), 0) = 0 THEN NULL
-        ELSE ROUND(
-            (SUM(g.monto) - COALESCE(SUM(p.monto_presupuestado), 0)) 
-            / COALESCE(SUM(p.monto_presupuestado), 0) * 100, 2
-        )
-    END AS desviacion_pct
-FROM gastos_clean g
-LEFT JOIN presupuesto_clean p
+    g.gasto_total,
+    p.presupuesto,                                   -- NULL = centro sin presupuesto
+    g.gasto_total - p.presupuesto AS diferencia,
+    ROUND((g.gasto_total - p.presupuesto) / NULLIF(p.presupuesto, 0) * 100, 2) AS desviacion_pct
+FROM gasto_mensual g
+LEFT JOIN presupuesto_mensual p
     ON g.categoria = p.categoria
     AND g.centro_costo = p.centro_costo
-    AND g.mes = p.mes
-GROUP BY 1, 2, 3
-ORDER BY diferencia DESC;
+    AND g.mes = p.mes;
 ```
+
+Control de calidad: la suma de `gasto_total` en el resultado debe ser igual al gasto de la tabla original (12.768.859.692).
+
+Consulta completa en [`05_gastos_vs_presupuesto.sql`](sql/05_gastos_vs_presupuesto.sql). El resumen por categoría está en [`06_resumen_desviacion.sql`](sql/06_resumen_desviacion.sql).
+
+---
+
+## Resultados
+
+Solo 6 de los 20 centros de costo tienen presupuesto. La desviación se calcula sobre esos 6, para comparar los mismos centros en ambos lados.
+
+| Cobertura | Centros | Gasto (millones) |
+|---|---:|---:|
+| Con presupuesto | 6 | $3.832 |
+| Sin presupuesto | 14 | $8.937 |
+| **Total** | **20** | **$12.769** |
+
+Desviación en los 6 centros con presupuesto (versión Budget, en millones):
+
+| Categoría | Gasto | Presupuesto | Diferencia | Desviación |
+|---|---:|---:|---:|---:|
+| Activo Fijo | $1.252 | $851 | $402 | 47,2% |
+| Administración | $1.257 | $1.159 | $98 | 8,5% |
+| Personal | $1.323 | $2.367 | -$1.045 | -44,1% |
+| **Total** | **$3.832** | **$4.377** | **-$545** | **-12,4%** |
 
 ---
 
 ## Dashboard Power BI
 
+> **Nota:** el `.pbix` y las imágenes son de una versión anterior, que sumaba las tres versiones del presupuesto. Sus cifras de presupuesto y desviación están en corrección; las vigentes son las de la sección Resultados. Las consultas y medidas corregidas están en [`powerbi/`](powerbi/).
+
 ![Dashboard](visuals/dashboard.gif)
 
-El dashboard consolida los resultados del análisis SQL en una vista ejecutiva de una página con filtros interactivos por centro de costo y categoría:
+Vista ejecutiva de una página:
 
-- **KPIs superiores:** Gasto total ($12,8M), presupuesto total ($13,3M), diferencia absoluta (-$550K) y % de desviación (-4,13%)
-- **Gasto vs Presupuesto por categoría:** Personal presenta la mayor subejecución en términos absolutos ($3,2M bajo presupuesto); Activo Fijo y Administración superan su presupuesto asignado
-- **Tendencia mensual:** Gasto consistentemente por debajo del presupuesto a lo largo del año, con peaks en agosto y octubre que superan el promedio mensual
-- **Top centros de costo:** Los 3 principales (mkt004, tec001, ope002) concentran la mayor proporción del gasto total — focos prioritarios de control
-- **Filtros interactivos:** permiten drill-down por centro de costo y categoría sin cambiar de página
+- **KPIs superiores:** gasto, presupuesto, diferencia y % de desviación
+- **Gasto vs. presupuesto por categoría**
+- **Tendencia mensual** de gasto y presupuesto
+- **Top centros de costo** por gasto
+- **Filtros interactivos** por centro de costo y categoría
 
 ---
 
@@ -279,12 +288,13 @@ El dashboard consolida los resultados del análisis SQL en una vista ejecutiva d
 
 | Hallazgo | Implicancia para el negocio |
 |---|---|
-| Gasto total 4,13% bajo presupuesto | Control presupuestario eficiente a nivel global, pero con distribución heterogénea entre categorías |
-| Personal: mayor subejecución absoluta | Posible subejecución en sueldos, cargos diferidos o vacantes sin cubrir — requiere revisión con el área |
-| Activo Fijo y Administración sobre presupuesto | Categorías que requieren seguimiento: pueden indicar compras no planificadas o reasignaciones |
-| Top 3 centros concentran la mayor proporción del gasto | Alta concentración: priorizar controles y revisión de estimaciones en mkt004, tec001 y ope002 |
-| Peaks de gasto en agosto y octubre | Comportamiento estacional a monitorear: posibles ajustes contables de cierre o provisiones adicionales |
-| 3 centros fantasma en presupuesto | Error de parametría detectado: TI999, MK0123, TEC1213 no existen en gastos reales — requiere corrección en sistema fuente |
+| 14 de 20 centros, con el 70% del gasto, no tienen presupuesto | Es el primer punto a resolver: sin presupuesto cargado no hay control posible sobre ese gasto |
+| En los 6 centros con presupuesto, el gasto está 12,4% por debajo | El total esconde diferencias grandes y opuestas entre categorías |
+| Personal: 44,1% bajo presupuesto ($1.045 millones) | Revisar con el área si hay vacantes sin cubrir, cargos diferidos o un presupuesto sobrestimado |
+| Activo Fijo: 47,2% sobre presupuesto ($402 millones) | Mayor sobregasto: revisar compras no planificadas o reasignaciones |
+| Los 3 centros con más gasto (mkt004, tec001, ope002) suman el 16% del total | El gasto está repartido de forma pareja entre los 20 centros; no hay concentración |
+| Mayor gasto mensual en octubre ($1.146 millones) y agosto ($1.141 millones) | Con un solo año de datos no se puede afirmar que sea estacional |
+| 3 centros fantasma en presupuesto | TI999, MK0123 y TEC1213 no existen en gastos reales: corregir en el sistema fuente |
 
 ---
 
@@ -295,7 +305,9 @@ Estas limitaciones son importantes para interpretar correctamente los resultados
 - **Dataset simulado:** los datos fueron generados con errores deliberados para practicar limpieza, no provienen de un sistema productivo real. Los montos y proporciones no reflejan ninguna empresa real.
 - **Sin ajuste por inflación:** los montos se comparan en términos nominales. En un análisis real, las variaciones deberían ajustarse por IPC para períodos superiores a un año.
 - **Sin dimensión de tipo de cambio:** el dataset no incluye gastos en moneda extranjera (USD/EUR), que en entornos bancarios reales son parte relevante del control.
-- **Presupuesto sin versión seleccionada:** el dataset incluye versiones Budget, Forecast Q1 y Forecast Q2. El análisis suma todas las versiones; en producción se debería filtrar por la versión vigente del período.
+- **Versión del presupuesto:** se compara contra Budget, el presupuesto original. En una empresa se usaría la versión vigente según la política de cada período.
+- **Presupuesto parcial:** 14 de los 20 centros de costo no tienen presupuesto, por lo que la desviación no representa el gasto total.
+- **Varias líneas de presupuesto por centro, categoría y mes:** se interpretan como partidas distintas y se suman.
 - **Sin contexto organizacional:** los centros de costo son códigos genéricos. En un análisis real, estarían mapeados a áreas, responsables y jerarquías organizacionales.
 
 ---
@@ -307,7 +319,7 @@ Mejoras planificadas para versiones futuras del proyecto:
 - **Migración a Python (pandas):** replicar el proceso de limpieza y análisis en un notebook Jupyter para portabilidad y reproducibilidad
 - **Modelo dimensional:** rediseñar el dataset con tabla de hechos y dimensiones (dim_centro_costo, dim_categoria, dim_fecha) para mejorar el modelado en Power BI
 - **Forecast simple:** agregar proyección de cierre anual basada en tendencia del gasto acumulado vs. presupuesto restante
-- **Automatización:** simular el pipeline completo con un job programado (equivalente a lo implementado en Databricks en entorno productivo)
+- **Automatización:** simular el pipeline completo con un job programado (similar a los jobs programados que desarrollé en Databricks)
 
 ---
 
@@ -318,16 +330,22 @@ Mejoras planificadas para versiones futuras del proyecto:
 │   ├── Gastos.csv
 │   ├── Presupuesto.csv
 │   └── Visualizador_gastos vs presupuestos.pbix
+├── powerbi/
+│   ├── Gastos.m
+│   ├── Presupuesto.m
+│   └── medidas.dax
 ├── sql/
+│   ├── 00_carga.sql
 │   ├── 01_cleaning.sql
 │   ├── 02_gasto_total.sql
 │   ├── 03_variaciones.sql
 │   ├── 04_ranking_centros.sql
-│   └── 05_gasto_vs_presupuesto.sql
+│   ├── 05_gastos_vs_presupuesto.sql
+│   └── 06_resumen_desviacion.sql
 ├── visuals/
-│   ├── Dashboard_control_presupuestario.gif
-│   ├── Gasto_por_categorias.png
-│   └── Centros_de_costos.png
+│   ├── dashboard.gif
+│   ├── dashboard_power_bi.png
+│   └── Gasto_por_categorias.png
 └── README.md
 ```
 
@@ -335,7 +353,7 @@ Mejoras planificadas para versiones futuras del proyecto:
 
 ## Stack Técnico
 
-- **SQL** — compatible con Databricks SQL, DuckDB, PostgreSQL, BigQuery
+- **SQL** — probado en DuckDB; en otros motores hay que adaptar la carga y las funciones de fecha
 - **Power BI** — modelado de datos, DAX básico, dashboard ejecutivo con filtros interactivos
 - **Excel** — generación del dataset y validación de resultados
 
