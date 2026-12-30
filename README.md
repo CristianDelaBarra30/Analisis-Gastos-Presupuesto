@@ -270,17 +270,17 @@ Desviación en los 6 centros con presupuesto (versión Budget, en millones):
 
 ## Dashboard Power BI
 
-> **Nota:** el `.pbix` y las imágenes son de una versión anterior, que sumaba las tres versiones del presupuesto. Sus cifras de presupuesto y desviación están en corrección; las vigentes son las de la sección Resultados. Las consultas y medidas corregidas están en [`powerbi/`](powerbi/).
-
-![Dashboard](visuals/dashboard.gif)
+![Dashboard](visuals/dashboard_power_bi.png)
 
 Vista ejecutiva de una página:
 
-- **KPIs superiores:** gasto, presupuesto, diferencia y % de desviación
-- **Gasto vs. presupuesto por categoría**
-- **Tendencia mensual** de gasto y presupuesto
-- **Top centros de costo** por gasto
-- **Filtros interactivos** por centro de costo y categoría
+- **KPIs superiores:** gasto total, gasto con presupuesto, presupuesto, diferencia y % de desviación
+- **Gasto vs. presupuesto por categoría**, en los 6 centros con presupuesto
+- **Tendencia mensual** de gasto y presupuesto, en los mismos 6 centros
+- **Top centros de costo** por gasto, sobre los 20 centros
+- **Filtros interactivos** por centro de costo (los 6 con presupuesto) y categoría
+
+El código de las consultas y medidas está en [`powerbi/`](powerbi/).
 
 ---
 
@@ -343,7 +343,6 @@ Mejoras planificadas para versiones futuras del proyecto:
 │   ├── 05_gastos_vs_presupuesto.sql
 │   └── 06_resumen_desviacion.sql
 ├── visuals/
-│   ├── dashboard.gif
 │   ├── dashboard_power_bi.png
 │   └── Gasto_por_categorias.png
 └── README.md
